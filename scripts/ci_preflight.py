@@ -83,6 +83,7 @@ MYPY_TARGETS = (
     "mesh_core.py",
     "scripts/workstation_mesh.py",
     "scripts/mesh_agent_bridge.py",
+    "scripts/mesh_live_console.py",
     "scripts/ci_preflight.py",
 )
 UNSAFE_AST_CALLS = frozenset({"eval", "exec", "os.system", "pickle.load", "pickle.loads", "yaml.load"})
