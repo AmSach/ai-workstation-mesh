@@ -484,7 +484,21 @@ def attach_stdio_bridge(state_file: Path) -> int:
     sock.settimeout(None)
     _write_json_line(sock, {"op": "auth", "token": token})
 
-    def _socket_to_stdout() -> None:
+    def _stdin_to_socket() -> None:
+        try:
+            while True:
+                stdin_line = sys.stdin.readline()
+                if not stdin_line:
+                    _write_json_line(sock, {"op": "close"})
+                    break
+                sock.sendall(stdin_line.encode("utf-8"))
+        except OSError:
+            pass
+
+    writer_thread = threading.Thread(target=_stdin_to_socket, daemon=True)
+    writer_thread.start()
+
+    try:
         sock_reader = sock.makefile("r", encoding="utf-8", errors="replace")
         while True:
             line = sock_reader.readline()
@@ -492,22 +506,13 @@ def attach_stdio_bridge(state_file: Path) -> int:
                 break
             sys.stdout.write(line)
             sys.stdout.flush()
-
-    reader_thread = threading.Thread(target=_socket_to_stdout, daemon=True)
-    reader_thread.start()
-
-    try:
-        while True:
-            stdin_line = sys.stdin.readline()
-            if not stdin_line:
-                _write_json_line(sock, {"op": "close"})
-                break
-            sock.sendall(stdin_line.encode("utf-8"))
     except OSError:
         pass
     finally:
-        sock.close()
-    reader_thread.join(timeout=2.0)
+        try:
+            sock.close()
+        except OSError:
+            pass
     return 0
 
 
@@ -722,10 +727,14 @@ def connect_to_live_session(
                 print(f"\n[Remote Error] {msg.get('message', '')}", file=sys.stderr, flush=True)
         stop_event.set()
 
-    out_thread = threading.Thread(target=_pump_ssh_stdout, daemon=True)
-    out_thread.start()
+    in_thread = threading.Thread(
+        target=_read_key_events_windows,
+        args=(ssh_proc.stdin, stop_event),
+        daemon=True,
+    )
+    in_thread.start()
     try:
-        _read_key_events_windows(ssh_proc.stdin, stop_event)
+        _pump_ssh_stdout()
     finally:
         stop_event.set()
         if ssh_proc.stdin is not None:
@@ -736,7 +745,6 @@ def connect_to_live_session(
             except OSError:
                 pass
         ssh_proc.wait(timeout=5)
-        out_thread.join(timeout=2.0)
     return ssh_proc.returncode or 0
 
 
