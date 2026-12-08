@@ -761,6 +761,89 @@ def test_three_way_channel_post_merge_and_relay(tmp_path: Path, monkeypatch: pyt
     assert "DASHBOARD.md" in joined_cmds
 
 
+def test_watch_peers_connection_alert_and_master_watcher_autostart(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify --watch-peers posts peer connection alerts, syncs workstations.json, and installs watcher cmd."""
+    mailbox_dir = tmp_path / "peer_watch_mailbox"
+    bridge.init_mailbox(mailbox_dir=mailbox_dir)
+
+    cfg_path = tmp_path / "workstations.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "default_project_dir": str(tmp_path),
+                "ssh_connect_timeout_seconds": 10,
+                "command_timeout_seconds": 300,
+                "workstations": [
+                    {
+                        "name": "friend-1-windows",
+                        "host": "friend-1-windows.tailnet-pending.ts.net",
+                        "ssh_user": "friend1",
+                        "ssh_port": 22,
+                        "os": "windows",
+                        "python_exe": "python",
+                        "project_dir": r"C:\repos\project_alpha",
+                        "enabled": False,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    alerts_log = tmp_path / "peer_alerts.log"
+
+    ts_status = {
+        "BackendState": "Running",
+        "Peer": {
+            "peer-1": {
+                "HostName": "friend-1-windows",
+                "DNSName": "friend-1-windows.tailnet-live.ts.net.",
+                "OS": "windows",
+                "Online": True,
+                "TailscaleIPs": ["100.88.1.10"],
+            }
+        },
+    }
+    monkeypatch.setattr(bridge, "_resolve_tailscale_executable", lambda: "tailscale")
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_kwargs: subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(ts_status), stderr=""),
+    )
+
+    alerts = bridge.watch_outbox(
+        mailbox_dir=mailbox_dir,
+        interval_seconds=1,
+        max_cycles=1,
+        pull_ssh=False,
+        relay_3way=True,
+        watch_peers=True,
+        alerts_log_path=alerts_log,
+        config_path=cfg_path,
+    )
+    assert any(item.latest_status == "PEER_CONNECTED" and item.workstation == "friend-1-windows" for item in alerts)
+    updated_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert updated_cfg["workstations"][0]["host"] == "friend-1-windows.tailnet-live.ts.net"
+    assert updated_cfg["workstations"][0]["enabled"] is True
+    assert "Peer connected on tailnet: friend-1-windows" in (mailbox_dir / "CHANNEL_LOG.md").read_text(encoding="utf-8")
+    assert "PEER_CONNECTED" in alerts_log.read_text(encoding="utf-8")
+
+    # Also verify install_master_watcher creates & cleans up Startup .cmd cleanly
+    startup_dir = tmp_path / "Startup"
+    dry_res = bridge.install_master_watcher(interval_seconds=30, startup_dir=startup_dir, dry_run=True)
+    assert dry_res.dry_run is True
+    live_res = bridge.install_master_watcher(interval_seconds=30, startup_dir=startup_dir, dry_run=False, start_now=False)
+    launcher = Path(live_res.launcher_path)
+    assert launcher.exists()
+    body = launcher.read_text(encoding="utf-8")
+    assert "--pull-ssh --relay-3way --watch-peers" in body
+    removed = bridge.install_master_watcher(startup_dir=startup_dir, remove=True)
+    assert removed.action == "removed"
+    assert not launcher.exists()
+
+
 def test_bridge_ast_hygiene_zero_dashes_and_no_private_keys() -> None:
     """Enforce zero em/en dashes, descriptive vars, narrow catches, and zero secrets across bridge files."""
     banned_short_names = {

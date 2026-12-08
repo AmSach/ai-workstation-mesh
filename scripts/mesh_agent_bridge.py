@@ -1806,6 +1806,146 @@ def _pull_outboxes_via_scp(
     return pulled_channel_texts
 
 
+def _resolve_tailscale_executable() -> str | None:
+    """Locate the Tailscale CLI executable on PATH or the standard Windows install path."""
+    path_candidate = shutil.which("tailscale")
+    if path_candidate:
+        return path_candidate
+    win_default = Path(r"C:\Program Files\Tailscale\tailscale.exe")
+    if win_default.exists():
+        return str(win_default)
+    return None
+
+
+def _sync_online_tailscale_peer_into_config(
+    *,
+    host_name: str,
+    dns_name: str,
+    config_path: Path | None,
+) -> None:
+    """Update a matching entry in workstations.json with a newly online tailnet DNS hostname."""
+    cfg_file = Path(config_path) if config_path is not None else (ROOT_DIR / "workstations.json")
+    if not cfg_file.is_file() or not dns_name:
+        return
+    try:
+        payload = json.loads(cfg_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    if not isinstance(payload, dict) or not isinstance(payload.get("workstations"), list):
+        return
+
+    norm_host = host_name.strip().lower()
+    changed = False
+    for entry in payload["workstations"]:
+        if not isinstance(entry, dict):
+            continue
+        entry_name = str(entry.get("name", "")).strip().lower()
+        entry_host = str(entry.get("host", "")).strip().lower()
+        if entry_name == norm_host or (norm_host and entry_host.startswith(f"{norm_host}.")):
+            if entry.get("host") != dns_name:
+                entry["host"] = dns_name
+                changed = True
+            if not bool(entry.get("enabled", True)):
+                entry["enabled"] = True
+                changed = True
+    if changed:
+        cfg_file.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+
+def _poll_tailscale_peer_changes(
+    *,
+    mailbox_dir: Path,
+    known_online_peers: set[str],
+    config_path: Path | None = None,
+    logger: logging.Logger | None = None,
+) -> list[OutboxChangeAlert]:
+    """Detect newly online Tailscale peers without failing when Tailscale is unconfigured."""
+    active_logger = logger or get_bridge_logger()
+    tailscale_exe = _resolve_tailscale_executable()
+    if not tailscale_exe:
+        return []
+
+    try:
+        completed = _silent_subprocess_run([tailscale_exe, "status", "--json"], timeout=8)
+    except (subprocess.SubprocessError, OSError):
+        return []
+    if completed.returncode != 0 or not completed.stdout.strip():
+        return []
+
+    try:
+        status_obj = json.loads(completed.stdout)
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(status_obj, dict) or status_obj.get("BackendState") != "Running":
+        return []
+
+    peers_raw = status_obj.get("Peer")
+    if not isinstance(peers_raw, dict):
+        return []
+
+    currently_online: set[str] = set()
+    alerts: list[OutboxChangeAlert] = []
+    for peer_val in peers_raw.values():
+        if not isinstance(peer_val, dict) or not bool(peer_val.get("Online", False)):
+            continue
+        dns_name = str(peer_val.get("DNSName") or "").strip().rstrip(".")
+        host_name = str(peer_val.get("HostName") or dns_name or "peer").strip()
+        peer_key = dns_name or host_name
+        currently_online.add(peer_key)
+        if peer_key in known_online_peers:
+            continue
+
+        known_online_peers.add(peer_key)
+        peer_ips = peer_val.get("TailscaleIPs") or []
+        first_ip = str(peer_ips[0]) if isinstance(peer_ips, list) and peer_ips else "unknown"
+        peer_os = str(peer_val.get("OS") or "unknown")
+        _sync_online_tailscale_peer_into_config(host_name=host_name, dns_name=dns_name, config_path=config_path)
+
+        msg_body = f"Peer connected on tailnet: {host_name} ({dns_name or first_ip}, ip={first_ip}, os={peer_os})"
+        post_message(
+            sender=MASTER_NODE_NAME,
+            recipient="all",
+            kind="status",
+            body=msg_body,
+            mailbox_dir=mailbox_dir,
+            config_path=config_path,
+            logger=active_logger,
+        )
+        alerts.append(
+            OutboxChangeAlert(
+                outbox_path=str(mailbox_dir / "CHANNEL_LOG.md"),
+                workstation=host_name,
+                sha256_prefix=hashlib.sha256(peer_key.encode("utf-8")).hexdigest()[:12],
+                latest_task_id="",
+                latest_status="PEER_CONNECTED",
+            )
+        )
+
+    # Clear disconnected peers so subsequent reconnections trigger fresh connection notices
+    for stale_key in list(known_online_peers):
+        if stale_key not in currently_online:
+            known_online_peers.discard(stale_key)
+
+    return alerts
+
+
+def _append_peer_alert_log(alerts: Sequence[OutboxChangeAlert], alerts_log_path: Path) -> None:
+    """Append timestamped peer and mailbox sync alerts to data/peer_alerts.log cleanly."""
+    if not alerts:
+        return
+    alerts_log_path.parent.mkdir(parents=True, exist_ok=True)
+    now_iso = _utc_now_iso()
+    entries = [
+        (
+            f"{now_iso} workstation={alert.workstation} status={alert.latest_status} "
+            f"task_id={alert.latest_task_id or 'none'} sha256={alert.sha256_prefix}"
+        )
+        for alert in alerts
+    ]
+    with alerts_log_path.open("a", encoding="utf-8") as handle:
+        handle.write("\n".join(entries) + "\n")
+
+
 def _broadcast_3way_state_to_peers(
     *,
     mailbox_dir: Path,
@@ -1840,14 +1980,28 @@ def scan_outbox_changes(
     previous_hashes: dict[str, str] | None = None,
     pull_ssh: bool = False,
     relay_3way: bool = False,
+    watch_peers: bool = False,
+    known_online_peers: set[str] | None = None,
     peer_channel_texts: Sequence[str] = (),
     git_branch: str = "",
     config_path: Path | None = None,
     logger: logging.Logger | None = None,
 ) -> tuple[list[OutboxChangeAlert], dict[str, str]]:
-    """Inspect OUTBOX files (and optional 3-way CHANNEL_LOG relay), rebuild DASHBOARD, and return alerts."""
+    """Inspect OUTBOX files, optional Tailscale peer joins, and 3-way CHANNEL_LOG relay."""
     active_logger = logger or get_bridge_logger()
     resolved_dir = Path(mailbox_dir) if mailbox_dir is not None else DEFAULT_MAILBOX_DIR
+    alerts: list[OutboxChangeAlert] = []
+    if watch_peers:
+        peer_tracker = known_online_peers if known_online_peers is not None else set()
+        alerts.extend(
+            _poll_tailscale_peer_changes(
+                mailbox_dir=resolved_dir,
+                known_online_peers=peer_tracker,
+                config_path=config_path,
+                logger=active_logger,
+            )
+        )
+
     if git_branch:
         _sync_mailbox_git_branch(mailbox_dir=resolved_dir, git_branch=git_branch, direction="pull", logger=active_logger)
 
@@ -1870,7 +2024,6 @@ def scan_outbox_changes(
     responses_dir = resolved_dir / "responses"
     prior = dict(previous_hashes or {})
     updated_hashes: dict[str, str] = {}
-    alerts: list[OutboxChangeAlert] = []
 
     if responses_dir.is_dir():
         for outbox_file in sorted(responses_dir.glob("*_OUTBOX.md")):
@@ -1940,17 +2093,21 @@ def watch_outbox(
     max_cycles: int = 0,
     pull_ssh: bool = False,
     relay_3way: bool = False,
+    watch_peers: bool = False,
+    alerts_log_path: Path | None = None,
     git_branch: str = "",
     config_path: Path | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     logger: logging.Logger | None = None,
 ) -> list[OutboxChangeAlert]:
-    """Poll OUTBOX/3-way channel updates and emit alerts + sync across Master and both friends."""
+    """Poll OUTBOX, Tailscale peer joins, and 3-way channel updates across Master and friends."""
     if interval_seconds <= 0:
         raise MailboxError("interval_seconds must be a positive integer.")
 
     seen_hashes: dict[str, str] = {}
+    known_online_peers: set[str] = set()
     all_alerts: list[OutboxChangeAlert] = []
+    resolved_alerts_log = alerts_log_path if alerts_log_path is not None else (ROOT_DIR / "data" / "peer_alerts.log")
     cycle = 0
     while max_cycles <= 0 or cycle < max_cycles:
         cycle += 1
@@ -1959,10 +2116,14 @@ def watch_outbox(
             previous_hashes=seen_hashes,
             pull_ssh=pull_ssh,
             relay_3way=relay_3way,
+            watch_peers=watch_peers,
+            known_online_peers=known_online_peers,
             git_branch=git_branch,
             config_path=config_path,
             logger=logger,
         )
+        if alerts and (watch_peers or alerts_log_path is not None):
+            _append_peer_alert_log(alerts, resolved_alerts_log)
         for alert in alerts:
             all_alerts.append(alert)
             print(
@@ -1985,33 +2146,32 @@ def _default_windows_startup_dir() -> Path:
     return Path.home() / "AppData" / "Roaming" / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
 
 
-def install_worker_autostart(
+def _resolve_pythonw_executable() -> str:
+    """Prefer windowless pythonw.exe next to sys.executable on Windows when available."""
+    current_exe = Path(sys.executable)
+    if os.name == "nt":
+        sibling_pythonw = current_exe.with_name("pythonw.exe")
+        if sibling_pythonw.exists():
+            return str(sibling_pythonw)
+    return str(current_exe)
+
+
+def _manage_windows_autostart_cmd(
     *,
     workstation: str,
-    interval_seconds: int = DEFAULT_POLL_INTERVAL_SECONDS,
-    executor: str = "auto",
+    launcher_filename: str,
+    log_path: Path,
+    quoted_cmd: str,
+    role_label: str,
     startup_dir: Path | None = None,
     dry_run: bool = False,
     remove: bool = False,
     logger: logging.Logger | None = None,
 ) -> BridgeAutostartResult:
-    """Register, preview, or remove user-level Windows Startup `.cmd` launching the 60s bridge worker."""
+    """Create, preview, or remove a user-level Windows Startup `.cmd` launcher cleanly."""
     active_logger = logger or get_bridge_logger()
-    if executor not in VALID_EXECUTORS:
-        raise MailboxError(f"Unsupported executor '{executor}'. Allowed: {sorted(VALID_EXECUTORS)}")
-    if interval_seconds <= 0:
-        raise MailboxError("interval_seconds must be a positive integer.")
-
     resolved_startup_dir = Path(startup_dir) if startup_dir is not None else _default_windows_startup_dir()
-    safe_slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", workstation.strip()) or "workstation"
-    launcher_path = resolved_startup_dir / f"mesh_bridge_worker_{safe_slug}.cmd"
-    log_path = ROOT_DIR / "data" / f"bridge_worker_{safe_slug}.log"
-    script_path = ROOT_DIR / "scripts" / "mesh_agent_bridge.py"
-    quoted_cmd = (
-        f'"{sys.executable}" "{script_path}" worker '
-        f"--workstation {shlex.quote(workstation) if os.name != 'nt' else workstation} "
-        f"--interval {interval_seconds} --executor {executor}"
-    )
+    launcher_path = resolved_startup_dir / launcher_filename
 
     if remove:
         if not dry_run and launcher_path.exists():
@@ -2022,7 +2182,7 @@ def install_worker_autostart(
             dry_run=dry_run,
             launcher_path=str(launcher_path),
             command_line="",
-            detail=f"{'Would remove' if dry_run else 'Removed'} bridge worker Startup launcher {launcher_path}.",
+            detail=f"{'Would remove' if dry_run else 'Removed'} {role_label} Startup launcher {launcher_path}.",
         )
 
     launcher_body = (
@@ -2040,18 +2200,136 @@ def install_worker_autostart(
         resolved_startup_dir.mkdir(parents=True, exist_ok=True)
         launcher_path.write_text(launcher_body, encoding="utf-8")
 
-    active_logger.info(
-        "Configured bridge worker autostart for %s (dry_run=%s)",
-        workstation,
-        dry_run,
-    )
+    active_logger.info("Configured %s autostart for %s (dry_run=%s)", role_label, workstation, dry_run)
     return BridgeAutostartResult(
         workstation=workstation,
         action="installed",
         dry_run=dry_run,
         launcher_path=str(launcher_path),
         command_line=quoted_cmd,
-        detail=f"{'Would write' if dry_run else 'Wrote'} bridge worker Startup launcher {launcher_path}.",
+        detail=f"{'Would write' if dry_run else 'Wrote'} {role_label} Startup launcher {launcher_path}.",
+    )
+
+
+def install_worker_autostart(
+    *,
+    workstation: str,
+    interval_seconds: int = DEFAULT_POLL_INTERVAL_SECONDS,
+    executor: str = "auto",
+    startup_dir: Path | None = None,
+    dry_run: bool = False,
+    remove: bool = False,
+    logger: logging.Logger | None = None,
+) -> BridgeAutostartResult:
+    """Register, preview, or remove user-level Windows Startup `.cmd` launching the 60s bridge worker."""
+    if executor not in VALID_EXECUTORS:
+        raise MailboxError(f"Unsupported executor '{executor}'. Allowed: {sorted(VALID_EXECUTORS)}")
+    if interval_seconds <= 0:
+        raise MailboxError("interval_seconds must be a positive integer.")
+
+    safe_slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", workstation.strip()) or "workstation"
+    script_path = ROOT_DIR / "scripts" / "mesh_agent_bridge.py"
+    quoted_cmd = (
+        f'"{sys.executable}" "{script_path}" worker '
+        f"--workstation {shlex.quote(workstation) if os.name != 'nt' else workstation} "
+        f"--interval {interval_seconds} --executor {executor}"
+    )
+    return _manage_windows_autostart_cmd(
+        workstation=workstation,
+        launcher_filename=f"mesh_bridge_worker_{safe_slug}.cmd",
+        log_path=ROOT_DIR / "data" / f"bridge_worker_{safe_slug}.log",
+        quoted_cmd=quoted_cmd,
+        role_label="bridge worker",
+        startup_dir=startup_dir,
+        dry_run=dry_run,
+        remove=remove,
+        logger=logger,
+    )
+
+
+def install_master_watcher(
+    *,
+    interval_seconds: int = DEFAULT_WATCH_INTERVAL_SECONDS,
+    startup_dir: Path | None = None,
+    dry_run: bool = False,
+    remove: bool = False,
+    start_now: bool = False,
+    logger: logging.Logger | None = None,
+) -> BridgeAutostartResult:
+    """Register Startup autostart for Master's silent peer + 3-way mailbox watcher (optionally start now)."""
+    if interval_seconds <= 0:
+        raise MailboxError("interval_seconds must be a positive integer.")
+
+    active_logger = logger or get_bridge_logger()
+    python_runner = _resolve_pythonw_executable()
+    script_path = ROOT_DIR / "scripts" / "mesh_agent_bridge.py"
+    log_path = ROOT_DIR / "data" / "master_watcher.log"
+    pid_path = ROOT_DIR / "data" / "master_watcher.pid"
+    quoted_cmd = f'"{python_runner}" "{script_path}" watch-outbox --interval {interval_seconds} --pull-ssh --relay-3way --watch-peers'
+    result = _manage_windows_autostart_cmd(
+        workstation=MASTER_NODE_NAME,
+        launcher_filename="mesh_master_watcher.cmd",
+        log_path=log_path,
+        quoted_cmd=quoted_cmd,
+        role_label="master watcher",
+        startup_dir=startup_dir,
+        dry_run=dry_run,
+        remove=remove,
+        logger=active_logger,
+    )
+    if dry_run or remove or not start_now:
+        return result
+
+    if pid_path.is_file():
+        try:
+            old_pid = int(pid_path.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            old_pid = 0
+        if old_pid > 0 and _is_process_alive(old_pid):
+            return BridgeAutostartResult(
+                workstation=result.workstation,
+                action="already_running",
+                dry_run=False,
+                launcher_path=result.launcher_path,
+                command_line=result.command_line,
+                detail=f"Master watcher already active (pid={old_pid}); Startup launcher refreshed at {result.launcher_path}.",
+            )
+
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    worker_argv = [
+        python_runner,
+        str(script_path),
+        "watch-outbox",
+        "--interval",
+        str(interval_seconds),
+        "--pull-ssh",
+        "--relay-3way",
+        "--watch-peers",
+    ]
+    creation_flags = (
+        (int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)) | int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)))
+        if os.name == "nt"
+        else 0
+    )
+    with log_path.open("a", encoding="utf-8") as log_handle:
+        proc = subprocess.Popen(
+            worker_argv,
+            cwd=str(ROOT_DIR),
+            stdin=subprocess.DEVNULL,
+            stdout=log_handle,
+            stderr=log_handle,
+            close_fds=(os.name != "nt"),
+            creationflags=creation_flags,
+        )
+    pid_path.write_text(str(proc.pid), encoding="utf-8")
+    active_logger.info("Started silent master watcher pid=%s log=%s", proc.pid, log_path)
+    return BridgeAutostartResult(
+        workstation=result.workstation,
+        action="started",
+        dry_run=False,
+        launcher_path=result.launcher_path,
+        command_line=result.command_line,
+        detail=f"Installed Startup launcher and started background master watcher (pid={proc.pid}).",
     )
 
 
@@ -2140,6 +2418,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     watch_parser.add_argument("--once", action="store_true", help="Run one watch scan cycle and exit.")
     watch_parser.add_argument("--pull-ssh", action="store_true", help="Pull remote OUTBOX/CHANNEL_LOG over scp.")
     watch_parser.add_argument("--relay-3way", action="store_true", help="Merge & broadcast 3-way CHANNEL_LOG + DASHBOARD.")
+    watch_parser.add_argument("--watch-peers", action="store_true", help="Detect newly online Tailscale peers & sync workstations.json.")
     watch_parser.add_argument("--git-branch", default="")
     watch_parser.add_argument("--config", type=Path, default=None)
 
@@ -2150,6 +2429,16 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     auto_parser.add_argument("--startup-dir", type=Path, default=None)
     auto_parser.add_argument("--dry-run", action="store_true")
     auto_parser.add_argument("--remove", action="store_true")
+
+    master_auto_parser = subparsers.add_parser(
+        "install-master-watcher",
+        help="Register Startup autostart for Master's silent peer + 3-way mailbox watcher.",
+    )
+    master_auto_parser.add_argument("--interval", type=int, default=DEFAULT_WATCH_INTERVAL_SECONDS)
+    master_auto_parser.add_argument("--startup-dir", type=Path, default=None)
+    master_auto_parser.add_argument("--dry-run", action="store_true")
+    master_auto_parser.add_argument("--remove", action="store_true")
+    master_auto_parser.add_argument("--start-now", action="store_true", help="Also spawn background watcher immediately.")
 
     return parser
 
@@ -2283,6 +2572,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 max_cycles=cycles,
                 pull_ssh=args.pull_ssh,
                 relay_3way=args.relay_3way,
+                watch_peers=args.watch_peers,
                 git_branch=args.git_branch,
                 config_path=args.config,
                 logger=logger,
@@ -2301,6 +2591,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 logger=logger,
             )
             print(json.dumps(auto_res.__dict__, indent=2))
+            return 0
+
+        if args.subcommand == "install-master-watcher":
+            master_res = install_master_watcher(
+                interval_seconds=args.interval,
+                startup_dir=args.startup_dir,
+                dry_run=args.dry_run,
+                remove=args.remove,
+                start_now=args.start_now,
+                logger=logger,
+            )
+            print(json.dumps(master_res.__dict__, indent=2))
             return 0
 
     except MasterAuthorityError as exc:
