@@ -47,12 +47,19 @@ function Add-UniqueLineToFile {
     if (-not $trimmed) {
         return
     }
-    $existingLines = @()
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $rawLines = @()
+    $hadBom = $false
     if (Test-Path -LiteralPath $FilePath) {
-        $existingLines = Get-Content -LiteralPath $FilePath -ErrorAction SilentlyContinue
+        $bytes = [System.IO.File]::ReadAllBytes($FilePath)
+        $hadBom = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
+        $rawLines = @(Get-Content -LiteralPath $FilePath -ErrorAction SilentlyContinue | ForEach-Object {
+            ($_ -replace "^\uFEFF", "").TrimEnd()
+        } | Where-Object { $_ -ne "" })
     }
-    if ($existingLines -notcontains $trimmed) {
-        Add-Content -LiteralPath $FilePath -Value $trimmed -Encoding UTF8
+    if ($hadBom -or ($rawLines -notcontains $trimmed)) {
+        $finalLines = if ($rawLines -notcontains $trimmed) { @($rawLines + $trimmed) } else { $rawLines }
+        [System.IO.File]::WriteAllLines($FilePath, $finalLines, $utf8NoBom)
     }
 }
 
@@ -230,9 +237,29 @@ Write-Host "=== Step 4: Windows OpenSSH Server + Coordinator Public Key ===" -Fo
 $isAdmin = Test-IsAdministrator
 Install-CoordinatorSshKey -PublicKey $CoordinatorPublicKey -IsAdmin $isAdmin
 if ($isAdmin) {
-    $cap = Get-WindowsCapability -Online | Where-Object Name -like "OpenSSH.Server*" | Select-Object -First 1
-    if ($cap -and $cap.State -ne "Installed") {
-        Add-WindowsCapability -Online -Name $cap.Name | Out-Null
+    $sshdSvc = Get-Service -Name sshd -ErrorAction SilentlyContinue
+    if (-not $sshdSvc) {
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13
+        } catch {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        }
+        try {
+            $sshMsi = Join-Path $env:TEMP "OpenSSH-Win64-v10.4.0.0.msi"
+            $sshMsiUrl = "https://github.com/PowerShell/Win32-OpenSSH/releases/download/10.4.0.0p1-Preview/OpenSSH-Win64-v10.4.0.0.msi"
+            Write-Host "Installing official Microsoft Win32-OpenSSH Server MSI..." -ForegroundColor Cyan
+            Invoke-WebRequest -Uri $sshMsiUrl -OutFile $sshMsi -UseBasicParsing
+            $sshProc = Start-Process -FilePath "msiexec.exe" -ArgumentList @("/i", ('"{0}"' -f $sshMsi), "/qn", "ADDLOCAL=Server") -Wait -PassThru
+            if ($sshProc.ExitCode -ne 0) {
+                throw "OpenSSH MSI failed with exit code $($sshProc.ExitCode)."
+            }
+        } catch {
+            Write-Host "Win32-OpenSSH MSI install failed ($($_.Exception.Message)); falling back to Add-WindowsCapability OpenSSH.Server..." -ForegroundColor Yellow
+            $cap = Get-WindowsCapability -Online | Where-Object Name -like "OpenSSH.Server*" | Select-Object -First 1
+            if ($cap -and $cap.State -ne "Installed") {
+                Add-WindowsCapability -Online -Name $cap.Name | Out-Null
+            }
+        }
     }
     Start-Service sshd
     Set-Service -Name sshd -StartupType Automatic
