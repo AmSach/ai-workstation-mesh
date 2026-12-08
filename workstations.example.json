@@ -1,0 +1,33 @@
+{
+  "default_project_dir": "E:\\ai-workstation-mesh",
+  "ssh_connect_timeout_seconds": 10,
+  "command_timeout_seconds": 300,
+  "workstations": [
+    {
+      "name": "friend-1-windows",
+      "host": "friend-1.tailnet-example.ts.net",
+      "ssh_user": "friend",
+      "ssh_port": 22,
+      "os": "windows",
+      "python_exe": "python",
+      "project_dir": "C:\\Users\\friend\\repos\\ai-workstation-mesh",
+      "tags": ["gpu", "cuda", "fast"],
+      "min_ram_gb": 32.0,
+      "expected_vram_gb": 12.0,
+      "enabled": true
+    },
+    {
+      "name": "friend-linux-workstation",
+      "host": "linux-box.tailnet-example.ts.net",
+      "ssh_user": "dev",
+      "ssh_port": 22,
+      "os": "linux",
+      "python_exe": "python3",
+      "project_dir": "/home/dev/repos/ai-workstation-mesh",
+      "tags": ["cpu", "ram-heavy", "fast"],
+      "min_ram_gb": 64.0,
+      "expected_vram_gb": 0.0,
+      "enabled": false
+    }
+  ]
+}

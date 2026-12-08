@@ -1,0 +1,54 @@
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: check-yaml
+      - id: check-toml
+      - id: check-json
+      - id: end-of-file-fixer
+      - id: trailing-whitespace
+      - id: detect-private-key
+      - id: check-added-large-files
+        args: ["--maxkb=2048"]
+
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.8.4
+    hooks:
+      - id: ruff
+        args: ["--no-fix"]
+        files: ^(mesh_core\.py|(scripts|tests)/.*\.py)$
+      - id: ruff-format
+        args: ["--check"]
+        files: ^(mesh_core\.py|(scripts|tests)/.*\.py)$
+
+  - repo: https://github.com/PyCQA/bandit
+    rev: 1.8.0
+    hooks:
+      - id: bandit
+        args: ["-ll"]
+        files: ^(mesh_core\.py|scripts/.*\.py)$
+
+  - repo: local
+    hooks:
+      - id: mypy-mesh
+        name: Run mypy on mesh_core, workstation_mesh, mesh_agent_bridge, and ci_preflight
+        language: system
+        pass_filenames: false
+        files: ^(mesh_core\.py|scripts/(workstation_mesh|mesh_agent_bridge|ci_preflight)\.py)$
+        entry: >-
+          mypy --no-site-packages --python-version 3.11 --ignore-missing-imports --warn-unused-ignores
+          mesh_core.py scripts/workstation_mesh.py scripts/mesh_agent_bridge.py scripts/ci_preflight.py
+
+      - id: check-no-em-en-dashes
+        name: Verify zero em dashes or en dashes
+        language: python
+        types: [text]
+        files: (\.(py|md|toml|ya?ml|json|txt|sh|ps1)|\.gitignore|\.pre-commit-config\.yaml)$
+        entry: >-
+          python -c "import pathlib, sys;
+          bad = [];
+          [bad.append(f'{f}: contains em/en dash')
+          for f in sys.argv[1:]
+          if any(ch in pathlib.Path(f).read_text(encoding='utf-8', errors='ignore') for ch in ('\u2014', '\u2013'))];
+          print('\n'.join(bad)) if bad else None;
+          sys.exit(1 if bad else 0)"
