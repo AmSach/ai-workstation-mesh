@@ -22,6 +22,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -2095,6 +2096,7 @@ def watch_outbox(
     relay_3way: bool = False,
     watch_peers: bool = False,
     alerts_log_path: Path | None = None,
+    watch_log_path: Path | None = None,
     git_branch: str = "",
     config_path: Path | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -2104,37 +2106,62 @@ def watch_outbox(
     if interval_seconds <= 0:
         raise MailboxError("interval_seconds must be a positive integer.")
 
+    active_logger = logger or get_bridge_logger()
+    added_handler: RotatingFileHandler | None = None
+    if watch_log_path is not None:
+        watch_log_path.parent.mkdir(parents=True, exist_ok=True)
+        added_handler = RotatingFileHandler(watch_log_path, maxBytes=1_000_000, backupCount=2, encoding="utf-8")
+        added_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
+        active_logger.addHandler(added_handler)
+        active_logger.info(
+            "Started master watch loop (pid=%s interval=%ss pull_ssh=%s relay_3way=%s watch_peers=%s)",
+            os.getpid(),
+            interval_seconds,
+            pull_ssh,
+            relay_3way,
+            watch_peers,
+        )
+
     seen_hashes: dict[str, str] = {}
     known_online_peers: set[str] = set()
     all_alerts: list[OutboxChangeAlert] = []
     resolved_alerts_log = alerts_log_path if alerts_log_path is not None else (ROOT_DIR / "data" / "peer_alerts.log")
     cycle = 0
-    while max_cycles <= 0 or cycle < max_cycles:
-        cycle += 1
-        alerts, seen_hashes = scan_outbox_changes(
-            mailbox_dir=mailbox_dir,
-            previous_hashes=seen_hashes,
-            pull_ssh=pull_ssh,
-            relay_3way=relay_3way,
-            watch_peers=watch_peers,
-            known_online_peers=known_online_peers,
-            git_branch=git_branch,
-            config_path=config_path,
-            logger=logger,
-        )
-        if alerts and (watch_peers or alerts_log_path is not None):
-            _append_peer_alert_log(alerts, resolved_alerts_log)
-        for alert in alerts:
-            all_alerts.append(alert)
-            print(
-                f"[ALERT] MESH_SYNC updated: workstation={alert.workstation} "
-                f"task_id={alert.latest_task_id or 'none'} status={alert.latest_status} "
-                f"sha256={alert.sha256_prefix} path={alert.outbox_path}",
-                flush=True,
+    try:
+        while max_cycles <= 0 or cycle < max_cycles:
+            cycle += 1
+            alerts, seen_hashes = scan_outbox_changes(
+                mailbox_dir=mailbox_dir,
+                previous_hashes=seen_hashes,
+                pull_ssh=pull_ssh,
+                relay_3way=relay_3way,
+                watch_peers=watch_peers,
+                known_online_peers=known_online_peers,
+                git_branch=git_branch,
+                config_path=config_path,
+                logger=active_logger,
             )
-        if max_cycles > 0 and cycle >= max_cycles:
-            break
-        sleep_fn(float(interval_seconds))
+            if alerts and (watch_peers or alerts_log_path is not None):
+                _append_peer_alert_log(alerts, resolved_alerts_log)
+            for alert in alerts:
+                all_alerts.append(alert)
+                alert_line = (
+                    f"[ALERT] MESH_SYNC updated: workstation={alert.workstation} "
+                    f"task_id={alert.latest_task_id or 'none'} status={alert.latest_status} "
+                    f"sha256={alert.sha256_prefix} path={alert.outbox_path}"
+                )
+                active_logger.info(alert_line)
+                if sys.stdout is not None:
+                    print(alert_line, flush=True)
+            if cycle == 1 and watch_log_path is not None and not alerts:
+                active_logger.info("Initial watch cycle completed cleanly (no peer/outbox changes yet).")
+            if max_cycles > 0 and cycle >= max_cycles:
+                break
+            sleep_fn(float(interval_seconds))
+    finally:
+        if added_handler is not None:
+            active_logger.removeHandler(added_handler)
+            added_handler.close()
     return all_alerts
 
 
@@ -2265,7 +2292,10 @@ def install_master_watcher(
     script_path = ROOT_DIR / "scripts" / "mesh_agent_bridge.py"
     log_path = ROOT_DIR / "data" / "master_watcher.log"
     pid_path = ROOT_DIR / "data" / "master_watcher.pid"
-    quoted_cmd = f'"{python_runner}" "{script_path}" watch-outbox --interval {interval_seconds} --pull-ssh --relay-3way --watch-peers'
+    quoted_cmd = (
+        f'"{python_runner}" "{script_path}" watch-outbox '
+        f'--interval {interval_seconds} --pull-ssh --relay-3way --watch-peers --log-file "{log_path}"'
+    )
     result = _manage_windows_autostart_cmd(
         workstation=MASTER_NODE_NAME,
         launcher_filename="mesh_master_watcher.cmd",
@@ -2305,22 +2335,23 @@ def install_master_watcher(
         "--pull-ssh",
         "--relay-3way",
         "--watch-peers",
+        "--log-file",
+        str(log_path),
     ]
     creation_flags = (
         (int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)) | int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)))
         if os.name == "nt"
         else 0
     )
-    with log_path.open("a", encoding="utf-8") as log_handle:
-        proc = subprocess.Popen(
-            worker_argv,
-            cwd=str(ROOT_DIR),
-            stdin=subprocess.DEVNULL,
-            stdout=log_handle,
-            stderr=log_handle,
-            close_fds=(os.name != "nt"),
-            creationflags=creation_flags,
-        )
+    proc = subprocess.Popen(
+        worker_argv,
+        cwd=str(ROOT_DIR),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+        creationflags=creation_flags,
+    )
     pid_path.write_text(str(proc.pid), encoding="utf-8")
     active_logger.info("Started silent master watcher pid=%s log=%s", proc.pid, log_path)
     return BridgeAutostartResult(
@@ -2419,6 +2450,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     watch_parser.add_argument("--pull-ssh", action="store_true", help="Pull remote OUTBOX/CHANNEL_LOG over scp.")
     watch_parser.add_argument("--relay-3way", action="store_true", help="Merge & broadcast 3-way CHANNEL_LOG + DASHBOARD.")
     watch_parser.add_argument("--watch-peers", action="store_true", help="Detect newly online Tailscale peers & sync workstations.json.")
+    watch_parser.add_argument("--log-file", type=Path, default=None, help="Optional rotating log file for background watcher.")
     watch_parser.add_argument("--git-branch", default="")
     watch_parser.add_argument("--config", type=Path, default=None)
 
@@ -2573,6 +2605,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 pull_ssh=args.pull_ssh,
                 relay_3way=args.relay_3way,
                 watch_peers=args.watch_peers,
+                watch_log_path=args.log_file,
                 git_branch=args.git_branch,
                 config_path=args.config,
                 logger=logger,
