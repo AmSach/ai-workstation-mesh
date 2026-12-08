@@ -86,7 +86,26 @@ function Get-DetectedRamGb {
     try {
         $pyCmd = Get-Command python -ErrorAction SilentlyContinue
         if ($pyCmd) {
-            $ramOut = & $pyCmd.Source -c "import ctypes; class M(ctypes.Structure): _fields_=[('l',ctypes.c_ulong),('m',ctypes.c_ulong),('t',ctypes.c_ulonglong),('a',ctypes.c_ulonglong),('p',ctypes.c_ulonglong),('ap',ctypes.c_ulonglong),('tv',ctypes.c_ulonglong),('av',ctypes.c_ulonglong),('ax',ctypes.c_ulonglong)]; x=M(); x.l=ctypes.sizeof(M); ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(x)); print(round(x.t/(1024**3), 1))" 2>$null
+            $pyCode = @"
+import ctypes
+class MemStat(ctypes.Structure):
+    _fields_ = [
+        ('dwLength', ctypes.c_ulong),
+        ('dwMemoryLoad', ctypes.c_ulong),
+        ('ullTotalPhys', ctypes.c_ulonglong),
+        ('ullAvailPhys', ctypes.c_ulonglong),
+        ('ullTotalPageFile', ctypes.c_ulonglong),
+        ('ullAvailPageFile', ctypes.c_ulonglong),
+        ('ullTotalVirtual', ctypes.c_ulonglong),
+        ('ullAvailVirtual', ctypes.c_ulonglong),
+        ('ullAvailExtendedVirtual', ctypes.c_ulonglong),
+    ]
+stat = MemStat()
+stat.dwLength = ctypes.sizeof(MemStat)
+ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat))
+print(round(stat.ullTotalPhys / (1024 ** 3), 1))
+"@
+            $ramOut = $pyCode | & $pyCmd.Source - 2>$null
             if ($LASTEXITCODE -eq 0 -and $ramOut) {
                 return [double]$ramOut.Trim()
             }
@@ -217,10 +236,13 @@ if ($isAdmin) {
     }
     Start-Service sshd
     Set-Service -Name sshd -StartupType Automatic
-    if (-not (Get-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -ErrorAction SilentlyContinue)) {
-        New-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -DisplayName "OpenSSH Server (sshd)" -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22 | Out-Null
+    $existingFw = Get-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -ErrorAction SilentlyContinue
+    if ($existingFw) {
+        Set-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -Enabled True -Action Allow -Profile Any | Out-Null
+    } else {
+        New-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -DisplayName "OpenSSH Server (sshd)" -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22 -Profile Any | Out-Null
     }
-    Write-Host "OpenSSH Server (sshd) is running, set to Automatic, and firewall TCP 22 is allowed." -ForegroundColor Green
+    Write-Host "OpenSSH Server (sshd) is running, set to Automatic, and firewall TCP 22 (Any profile) is allowed." -ForegroundColor Green
 } else {
     Write-Host "Not running as Administrator: run PowerShell as Administrator to install OpenSSH Server and set administrators_authorized_keys ACLs:" -ForegroundColor Yellow
     Write-Host "  Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0; Start-Service sshd; Set-Service sshd -StartupType Automatic"
