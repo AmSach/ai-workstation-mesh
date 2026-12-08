@@ -532,11 +532,12 @@ $hasDesktop = @(Get-Process explorer -ErrorAction SilentlyContinue).Count -gt 0
 if (-not $hasDesktop) {{
     throw "No active interactive desktop session (explorer.exe) found on workstation."
 }}
+$launchLine = '"{python_exe}" "{script_path}" serve --operator "{operator_name}" --state-file "' + $statePath + '" --cwd "{project_dir}"'
 $cmdLines = @(
     '@echo off',
     'title LIVE SHARED TERMINAL - Controlled by {operator_name}',
     'color 0A',
-    '"{python_exe}" "{script_path}" serve --operator "{operator_name}" --state-file "' + $statePath + '" --cwd "{project_dir}"'
+    $launchLine
 )
 [System.IO.File]::WriteAllLines($launcherPath, $cmdLines, (New-Object System.Text.UTF8Encoding($false)))
 $taskCmd = 'cmd.exe /c "' + $launcherPath + '"'
